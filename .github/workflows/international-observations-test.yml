@@ -1,0 +1,26 @@
+name: HERMES International Observations Test
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'engine/international_observations.py'
+      - 'tests/test_international_observations.py'
+      - '.github/workflows/international-observations-test.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m unittest discover -s tests -p test_international_observations.py -v
+      - run: python -m engine.international_observations --output /tmp/international.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: international-observations
+          path: /tmp/international.json
+          retention-days: 7
