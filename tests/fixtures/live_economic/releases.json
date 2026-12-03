@@ -1,0 +1,16 @@
+[
+  {
+    "event_id": "synthetic-uk-cpi",
+    "country": "GB",
+    "series_id": "D7G7",
+    "indicator": "UK CPI example",
+    "period": "2025-01",
+    "unit": "percent",
+    "actual": 3.0,
+    "release_timestamp": "2025-02-19T07:00:00Z",
+    "source": "https://www.ons.gov.uk/",
+    "verification": "official_release_verified",
+    "expectations": {"GBPUSD": "up", "EURGBP": "down"},
+    "synthetic_fixture": true
+  }
+]

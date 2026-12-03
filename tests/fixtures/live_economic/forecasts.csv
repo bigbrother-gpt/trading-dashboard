@@ -1,0 +1,3 @@
+country,series_id,unit,period,as_of,forecast,source
+GB,D7G7,percent,2025-01,2025-02-18T12:00:00Z,2.8,https://example.com/fixture
+GB,D7G7,percent,2025-01,2025-02-19T07:01:00Z,3.0,https://example.com/fixture

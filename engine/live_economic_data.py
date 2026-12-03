@@ -1,0 +1,202 @@
+"""Normalize official observations and join only explicitly evidenced release events."""
+import argparse
+import csv
+import json
+import math
+import re
+from collections import defaultdict
+from datetime import timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+from . import bls_connector, impact_divergence, ons_connector
+
+MONTHS = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
+WATCHLIST = frozenset("XAUUSD GBPUSD EURUSD EURGBP USDJPY NAS100 BTCUSD".split())
+BLS_UNITS = {"CUUR0000SA0": "index", "LNS14000000": "percent"}
+OFFICIAL_DOMAINS = ("bls.gov", "ons.gov.uk", "bea.gov", "federalreserve.gov",
+                    "bankofengland.co.uk", "ec.europa.eu", "ecb.europa.eu",
+                    "boj.or.jp", "stat.go.jp", "cao.go.jp")
+
+
+def number(value):
+    if isinstance(value, bool):
+        raise ValueError("Boolean is not a numeric observation")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("Values must be finite")
+    return result
+
+
+def time(value):
+    return impact_divergence.timestamp(value).astimezone(timezone.utc)
+
+
+def source(value, official=False):
+    parsed = urlparse(value)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+            or parsed.password or any(c.isspace() for c in value)):
+        raise ValueError("An HTTPS source URL is required")
+    if official and not any(parsed.hostname == d or parsed.hostname.endswith("." + d)
+                            for d in OFFICIAL_DOMAINS):
+        raise ValueError("Release URL must use a supported official domain")
+    return value
+
+
+def period(value):
+    value = value.strip().upper()
+    if re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2]|Q[1-4])", value):
+        return value
+    match = re.fullmatch(r"([0-9]{4}) ([A-Z]{3})", value)
+    if match and match[2] in MONTHS:
+        return f"{match[1]}-{MONTHS.index(match[2]) + 1:02d}"
+    raise ValueError(f"Unsupported reporting period: {value!r}")
+
+
+def key(row):
+    fields = tuple(row[name].strip().upper() for name in ("country", "series_id", "unit"))
+    if not all(fields):
+        raise ValueError("Country, series ID and units are required")
+    return (*fields, period(row["period"]))
+
+
+def csv_rows(path, fields):
+    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
+            raise ValueError(f"{path}: absent or duplicate CSV headers")
+        if not set(fields).issubset(reader.fieldnames):
+            raise ValueError(f"{path}: required columns: {', '.join(fields)}")
+        for row in reader:
+            if None in row or any(row[name] is None for name in fields):
+                raise ValueError(f"{path}:{reader.line_num}: invalid column count")
+            yield row
+
+
+def observations(bls=None, ons=None, ons_csv=None, ons_source=None):
+    rows = []
+    for payload, country in ((bls, "US"), (ons, "GB")):
+        for record in (payload or {}).get("observations", []):
+            row = dict(record, country=country)
+            if country == "US":
+                row["period"] = f'{row["year"]}-{row["period"][1:]}'
+                row["unit"] = BLS_UNITS[row["series_id"]]
+            if isinstance(row["actual"], str) and row["actual"].strip() in {"", "-", ".."}:
+                continue  # Official missing-observation markers are not numeric values.
+            rows.append(row)
+    if ons_csv:
+        if not ons_source:
+            raise ValueError("ONS CSV requires an official source URL")
+        for row in csv_rows(ons_csv, ("series_id", "indicator", "period", "actual", "unit")):
+            rows.append(dict(row, country="GB", source=ons_source))
+    results = []
+    for row in rows:
+        country, sid, unit, month = key(row)
+        results.append({"country": country, "series_id": sid, "unit": unit.lower(),
+                        "period": month, "indicator": row["indicator"],
+                        "actual": number(row["actual"]), "source": source(row["source"], official=True),
+                        "release_timestamp": None, "forecast": None,
+                        "verification": "observation_not_release_verified"})
+    return sorted(results, key=lambda row: (*key(row), row["source"], row["actual"]))
+
+
+def forecast_rows(path):
+    grouped = defaultdict(dict)
+    for row in csv_rows(path, ("country", "series_id", "unit", "period", "as_of", "forecast", "source")):
+        group, instant = grouped[key(row)], time(row["as_of"])
+        entry = {"value": number(row["forecast"]), "as_of": instant.isoformat(), "source": source(row["source"])}
+        if instant in group and group[instant] != entry:
+            raise ValueError("Conflicting forecasts for the same series and timestamp")
+        group[instant] = entry
+    return grouped
+
+
+def price_rows(path):
+    grouped = defaultdict(dict)
+    for row in csv_rows(path, ("instrument", "timestamp", "price", "source", "instrument_id")):
+        symbol = row["instrument"].strip().upper()
+        instant, value = time(row["timestamp"]), number(row["price"])
+        provider_id = row["instrument_id"].strip()
+        if symbol not in WATCHLIST or not provider_id or value <= 0:
+            raise ValueError("Invalid watchlist price or missing provider instrument ID")
+        venue = (source(row["source"]), provider_id)
+        group = grouped[symbol]
+        if group and next(iter(group.values()))[1] != venue:
+            raise ValueError(f"Multiple provider definitions for {symbol}")
+        if instant in group and group[instant] != (value, venue):
+            raise ValueError(f"Conflicting price for {symbol}")
+        group[instant] = (value, venue)
+    return grouped
+
+
+def build(releases, forecasts, prices, window_minutes=30):
+    if not isinstance(window_minutes, int) or not 1 <= window_minutes <= 1440:
+        raise ValueError("Market window must be between 1 and 1440 minutes")
+    window = timedelta(minutes=window_minutes)
+    result, seen = [], set()
+    for row in releases:
+        match, release = key(row), time(row["release_timestamp"])
+        event_id = row["event_id"].strip()
+        if not event_id or event_id in seen:
+            raise ValueError("Event IDs must be unique and nonempty")
+        seen.add(event_id)
+        official_url = source(row["source"], official=True)
+        if row.get("verification") != "official_release_verified":
+            raise ValueError("Verified release evidence is required; observations are not release events")
+        event = dict(row, actual=number(row["actual"]), release_timestamp=release.isoformat())
+        group = forecasts.get(match, {})
+        eligible = [instant for instant in group if instant < release]
+        forecast = group[max(eligible)] if eligible else None
+        event.update({"forecast": forecast["value"] if forecast else None,
+                      "forecast_evidence": forecast, "prices": {}, "price_evidence": {},
+                      "impact": None, "status": "missing_pre_release_forecast"})
+        for symbol in row.get("expectations", {}):
+            if symbol not in WATCHLIST:
+                raise ValueError(f"Unknown watchlist instrument {symbol}")
+            quotes = prices.get(symbol, {})
+            before = [t for t in quotes if release - window <= t < release]
+            after = [t for t in quotes if release < t <= release + window]
+            if before and after:
+                left, right = max(before), min(after)
+                event["prices"][symbol] = {"before": quotes[left][0], "after": quotes[right][0],
+                                           "before_timestamp": left.isoformat(), "after_timestamp": right.isoformat()}
+                url, provider_id = quotes[left][1]
+                event["price_evidence"][symbol] = {"source": url, "instrument_id": provider_id}
+        if forecast:
+            event["impact"] = impact_divergence.analyze(event)
+            event["status"] = "analyzed" if event["prices"] else "missing_market_prices"
+        event["source"] = official_url
+        result.append(event)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fetch-official-observations", action="store_true")
+    parser.add_argument("--ons-csv")
+    parser.add_argument("--ons-source")
+    parser.add_argument("--releases")
+    parser.add_argument("--forecasts")
+    parser.add_argument("--prices")
+    parser.add_argument("--window-minutes", type=int, default=30)
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    if bool(args.ons_csv) != bool(args.ons_source):
+        parser.error("--ons-csv and --ons-source must be supplied together")
+    bls = bls_connector.fetch_observations() if args.fetch_official_observations else None
+    ons = ons_connector.parse(ons_connector.fetch()) if args.fetch_official_observations else None
+    releases = json.loads(Path(args.releases).read_text(encoding="utf-8")) if args.releases else []
+    if not isinstance(releases, list):
+        parser.error("--releases must contain a JSON list")
+    result = {"observations": observations(bls, ons, args.ons_csv, args.ons_source),
+              "events": build(releases, forecast_rows(args.forecasts) if args.forecasts else {},
+                              price_rows(args.prices) if args.prices else {}, args.window_minutes),
+              "note": "CSV inputs are supplied evidence, not live feeds. Official observations do not verify release timestamps."}
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = args.output.with_name(args.output.name + ".tmp")
+    temporary.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(args.output)
+
+
+if __name__ == "__main__":
+    main()

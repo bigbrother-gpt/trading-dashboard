@@ -1,0 +1,38 @@
+# Live economic data integration
+
+Requires Python 3.11 or later; there are no third-party packages. From the repository root:
+
+```sh
+python -m unittest discover -s tests -v
+python -m engine.live_economic_data \
+  --fetch-official-observations --output /tmp/hermes-official-observations.json
+```
+
+The online command calls the existing BLS and ONS connectors. The resulting observations
+have no release timestamps or forecast values. They are not verified release events.
+
+For the reproducible offline example, all inputs below are synthetic. Do not publish
+their output as market or economic data.
+
+```sh
+python -m engine.live_economic_data \
+  --ons-csv tests/fixtures/live_economic/ons.csv --ons-source https://www.ons.gov.uk/ \
+  --releases tests/fixtures/live_economic/releases.json \
+  --forecasts tests/fixtures/live_economic/forecasts.csv \
+  --prices tests/fixtures/live_economic/prices.csv \
+  --output /tmp/hermes-offline-example.json
+```
+
+Use the fixture headers as the input contract. Releases must independently be verified
+against the source. The program validates the declared status and official domain but
+does not authenticate a claim by fetching or interpreting its release page. Periods
+are YYYY-MM or YYYY-Qn, or an English ONS month such as 2025 JAN. Forecasts must
+match country, series, period and unit, and be recorded strictly before the release.
+Market quotes must use one provider/instrument definition per symbol and bracket the
+release within 30 minutes on each side by default. All timestamps require an offset.
+No eligible evidence means no forecast, market reaction or causal claim is invented.
+
+On GitHub, run **HERMES Live Economic Data Offline Test** for the test suite. It
+has no deployment step. A separate **HERMES UK ONS Integration Test** exercises the
+existing official ONS connector. Forecast CSV and price CSV imports are not live
+feeds. This stage does not change the website or the Pages deployment workflow.
