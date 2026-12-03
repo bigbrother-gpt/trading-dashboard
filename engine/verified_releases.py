@@ -1,5 +1,6 @@
 """Reproduce an original BLS CPI release vintage from an explicit archive URL."""
 import argparse
+import gzip
 import hashlib
 import json
 import re
@@ -92,9 +93,21 @@ def fetch_bls_cpi(url):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bls-cpi-url", action="append", required=True)
+    parser.add_argument("--archive-gzip", type=Path)
+    parser.add_argument("--archive-sha256")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    releases = [fetch_bls_cpi(url) for url in dict.fromkeys(args.bls_cpi_url)]
+    if args.archive_gzip or args.archive_sha256:
+        if not (args.archive_gzip and args.archive_sha256 and len(args.bls_cpi_url) == 1):
+            parser.error("Replay requires one archive URL, a gzip file and the raw SHA-256")
+        with gzip.open(args.archive_gzip, "rb") as stream:
+            raw = stream.read(LIMIT + 1)
+        if hashlib.sha256(raw).hexdigest() != args.archive_sha256:
+            raise ValueError("Archived response failed SHA-256 validation")
+        releases = [dict(extract_bls_cpi(args.bls_cpi_url[0], raw), retrieval="checked_in_archive")]
+    else:
+        releases = [dict(fetch_bls_cpi(url), retrieval="live_archive_http")
+                    for url in dict.fromkeys(args.bls_cpi_url)]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(releases, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 

@@ -64,3 +64,19 @@ class OfficialEconomicEvidenceTest(unittest.TestCase):
         result = parse_bank_rate(page, date(2026, 12, 3))[0]
         self.assertEqual(result["effective_date"], "2025-12-18")
         self.assertIsNone(result["release_timestamp"])
+
+    def test_overlap_enrichment_stays_unexplained(self):
+        release = extract_bls_cpi(URL, ARCHIVE)
+        nearby = dict(release, event_id="fixture-nearby", release_timestamp="2025-02-12T13:50:00Z")
+        source = "https://example.com/fixture"
+        stamp = time("2025-02-12T12:00:00Z")
+        forecast = {("US", "CPI-U-MOM-SA", "PERCENT", "2025-01"): {
+            stamp: {"value": 0.3, "as_of": stamp.isoformat(), "source": source, "kind": "market_consensus"}}}
+        prices = {"EURUSD": {time("2025-02-12T13:29:00Z"): (1.01, (source, "synthetic-fx")),
+                             time("2025-02-12T13:31:00Z"): (1.02, (source, "synthetic-fx"))}}
+        event = build([release, nearby], forecast, prices)[0]
+        review, = event["divergence_review"]
+        candidate, = review["nearby_official_releases"]
+        self.assertEqual(candidate["offset_seconds"], 1200)
+        self.assertEqual(candidate["status"], "temporal_overlap_not_causation")
+        self.assertEqual(review["status"], "unexplained")

@@ -128,7 +128,13 @@ def price_rows(path):
         provider_id = row["instrument_id"].strip()
         if symbol not in WATCHLIST or not provider_id or value <= 0:
             raise ValueError("Invalid watchlist price or missing provider instrument ID")
-        venue = (source(row["source"]), provider_id)
+        kind = (row.get("kind") or "unspecified_intraday_observation").strip()
+        if kind not in {"unspecified_intraday_observation", "trade", "quote", "composite_reference_rate"}:
+            raise ValueError("Unsupported intraday price observation kind")
+        attribution = (row.get("attribution") or "").strip()
+        if kind == "composite_reference_rate" and not attribution:
+            raise ValueError("A composite reference rate requires attribution")
+        venue = (source(row["source"]), provider_id, kind, attribution)
         group = grouped[symbol]
         if group and next(iter(group.values()))[1] != venue:
             raise ValueError(f"Multiple provider definitions for {symbol}")
@@ -190,8 +196,13 @@ def build(releases, forecasts, prices, window_minutes=30):
                 left, right = max(before), min(after)
                 event["prices"][symbol] = {"before": quotes[left][0], "after": quotes[right][0],
                                            "before_timestamp": left.isoformat(), "after_timestamp": right.isoformat()}
-                url, provider_id = quotes[left][1]
-                event["price_evidence"][symbol] = {"source": url, "instrument_id": provider_id}
+                venue = quotes[left][1]
+                url, provider_id = venue[:2]
+                evidence = {"source": url, "instrument_id": provider_id,
+                            "kind": venue[2] if len(venue) > 2 else "unspecified_intraday_observation"}
+                if len(venue) > 3 and venue[3]:
+                    evidence["attribution"] = venue[3]
+                event["price_evidence"][symbol] = evidence
         if forecast and event["expectations"]:
             event["impact"] = impact_divergence.analyze(event)
             event["status"] = "analyzed" if event["prices"] else "missing_market_prices"
@@ -210,6 +221,24 @@ def build(releases, forecasts, prices, window_minutes=30):
             event["status"] = "missing_directional_hypothesis"
         event["source"] = official_url
         result.append(event)
+    for event in result:
+        if not event["divergence_review"]:
+            continue
+        stamp = time(event["release_timestamp"])
+        nearby = []
+        for candidate in result:
+            if candidate["event_id"] == event["event_id"]:
+                continue
+            offset = time(candidate["release_timestamp"]) - stamp
+            if abs(offset) <= timedelta(minutes=60):
+                nearby.append((abs(offset), candidate["event_id"], {
+                    "event_id": candidate["event_id"], "release_source": candidate["source"],
+                    "offset_seconds": int(offset.total_seconds()), "status": "temporal_overlap_not_causation",
+                }))
+        links = [match[-1] for match in sorted(nearby)[:10]]
+        for review in event["divergence_review"]:
+            review["nearby_official_releases"] = links
+            review["scope"] = "Only verified releases supplied to this run; absence is not evidence of no overlap."
     return result
 
 

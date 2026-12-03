@@ -68,7 +68,7 @@ def source(url):
 
 def sessions(moment):
     result={}
-    for name,zone,start,end in [('London','Europe/London',8,16),('New York','America/New_York',8,17)]:
+    for name,zone,start,end in [('London','Europe/London',8,16),('New York','America/New_York',8,17),('Tokyo','Asia/Tokyo',9,17)]:
         local=moment.astimezone(ZoneInfo(zone))
         result[name]={'local_time':local.isoformat(),'active':local.weekday()<5 and start<=local.hour<end}
     return result

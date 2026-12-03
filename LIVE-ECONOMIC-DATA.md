@@ -67,3 +67,12 @@ economic engine supplies conditional direction hypotheses and local session
 context. A detected divergence retains the evidence and starts as unexplained;
 possible contributing factors are checks, not asserted causes. No model is run
 by the integration.
+
+### Historical release replay
+
+The test fixture is the original U.S. Bureau of Labor Statistics HTML response,
+downloaded 2026-12-03 from https://www.bls.gov/news.release/archives/cpi_02122025.htm
+and stored compressed for testing, not published by Pages. Its uncompressed
+SHA-256 is `f10245cf69dc14d8d05398fe68b4b5d50f9a1f4b00dc87ae3a40ec447d12864e`.
+CI checks the replay and tests direct BLS archive access separately; HTTP 403
+is reported and never relabelled as a live fetch.

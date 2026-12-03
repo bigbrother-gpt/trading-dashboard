@@ -6,6 +6,7 @@ on:
       - 'engine/verified_releases.py'
       - 'engine/live_economic_data.py'
       - 'engine/uk_observations.py'
+      - 'tests/fixtures/live_economic/**'
       - '.github/workflows/official-economic-evidence-test.yml'
 permissions:
   contents: read
@@ -15,32 +16,57 @@ jobs:
     timeout-minutes: 8
     env:
       PYTHONDONTWRITEBYTECODE: '1'
+      BLS_ARCHIVE: https://www.bls.gov/news.release/archives/cpi_02122025.htm
+      BLS_ARCHIVE_SHA: f10245cf69dc14d8d05398fe68b4b5d50f9a1f4b00dc87ae3a40ec447d12864e
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Fetch UK and US observations and replay a historical release
+      - name: Fetch and verify UK and US observations
         run: |
           python -m engine.live_economic_data --fetch-official-observations --output /tmp/official.json
           python -m engine.uk_observations --output /tmp/uk.json
-          python -m engine.verified_releases --bls-cpi-url https://www.bls.gov/news.release/archives/cpi_02122025.htm --output /tmp/releases.json
-          python -m engine.live_economic_data --releases /tmp/releases.json --output /tmp/intelligence.json
-      - name: Verify source identity and missing-evidence behavior
-        run: |
           python - <<'PY'
           import json
           from pathlib import Path
           read = lambda name: json.loads(Path('/tmp', name + '.json').read_text())
           official = read('official')['observations']
-          assert {r['series_id'] for r in official} == {'D7G7','CUUR0000SA0','LNS14000000'}
           uk = read('uk')['observations']
+          assert {r['series_id'] for r in official} == {'D7G7','CUUR0000SA0','LNS14000000'}
           assert {r['series_id'] for r in uk} == {'IHYQ','MGSX','IUDBEDR'}
           assert all(r['release_timestamp'] is None for r in official + uk)
-          event, = read('intelligence')['events']
+          print(f'Validated {len(official)} core observations and {len(uk)} additional UK observations.')
+          PY
+      - name: Replay the checksummed original BLS archive
+        if: ${{ !cancelled() }}
+        run: |
+          python -m engine.verified_releases --bls-cpi-url "$BLS_ARCHIVE" --archive-gzip tests/fixtures/live_economic/bls-cpi-02122025.html.gz --archive-sha256 "$BLS_ARCHIVE_SHA" --output /tmp/releases.json
+          python -m engine.live_economic_data --releases /tmp/releases.json --output /tmp/intelligence.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          event, = json.loads(Path('/tmp/intelligence.json').read_text())['events']
           assert event['event_id'] == 'USDL-25-0174-CPI-U-MOM-SA'
           assert event['actual'] == 0.5 and event['previous'] == 0.4
           assert event['release_timestamp'] == '2025-02-12T13:30:00+00:00'
+          assert event['retrieval'] == 'checked_in_archive'
           assert event['status'] == 'missing_pre_release_forecast' and event['impact'] is None
-          print(f'Validated {len(official)} core observations and {len(uk)} additional UK observations.')
+          PY
+      - name: Probe direct access to the BLS archive
+        if: ${{ !cancelled() }}
+        run: |
+          python - <<'PY'
+          import os
+          from urllib.error import HTTPError
+          from engine.verified_releases import fetch_bls_cpi
+          try:
+              event = fetch_bls_cpi(os.environ['BLS_ARCHIVE'])
+          except HTTPError as exc:
+              if exc.code != 403:
+                  raise
+              print('::warning::BLS archive refused this runner (HTTP 403). The replay is not a live fetch.')
+          else:
+              assert event['event_id'] == 'USDL-25-0174-CPI-U-MOM-SA'
+              print('Direct live archive access verified.')
           PY
