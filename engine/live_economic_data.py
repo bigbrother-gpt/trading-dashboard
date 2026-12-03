@@ -9,7 +9,7 @@ from datetime import timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import bls_connector, impact_divergence, ons_connector
+from . import bls_connector, economic_engine, impact_divergence, ons_connector
 
 MONTHS = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
 WATCHLIST = frozenset("XAUUSD GBPUSD EURUSD EURGBP USDJPY NAS100 BTCUSD".split())
@@ -47,6 +47,8 @@ def period(value):
     value = value.strip().upper()
     if re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2]|Q[1-4])", value):
         return value
+    if re.fullmatch(r"[0-9]{4} Q[1-4]", value):
+        return value.replace(" ", "-")
     match = re.fullmatch(r"([0-9]{4}) ([A-Z]{3})", value)
     if match and match[2] in MONTHS:
         return f"{match[1]}-{MONTHS.index(match[2]) + 1:02d}"
@@ -102,9 +104,16 @@ def observations(bls=None, ons=None, ons_csv=None, ons_source=None):
 
 def forecast_rows(path):
     grouped = defaultdict(dict)
-    for row in csv_rows(path, ("country", "series_id", "unit", "period", "as_of", "forecast", "source")):
-        group, instant = grouped[key(row)], time(row["as_of"])
-        entry = {"value": number(row["forecast"]), "as_of": instant.isoformat(), "source": source(row["source"])}
+    for row in csv_rows(path, ("country", "series_id", "unit", "period", "as_of", "forecast", "source", "kind")):
+        kind = row["kind"].strip().lower()
+        if kind not in {"market_consensus", "model_estimate"}:
+            raise ValueError("Forecast kind must be market_consensus or model_estimate")
+        match, instant = key(row), time(row["as_of"])
+        entry = {"value": number(row["forecast"]), "as_of": instant.isoformat(),
+                 "source": source(row["source"]), "kind": kind}
+        if kind == "model_estimate":
+            continue  # Never substitute a model estimate for market consensus.
+        group = grouped[match]
         if instant in group and group[instant] != entry:
             raise ValueError("Conflicting forecasts for the same series and timestamp")
         group[instant] = entry
@@ -150,7 +159,28 @@ def build(releases, forecasts, prices, window_minutes=30):
         event.update({"forecast": forecast["value"] if forecast else None,
                       "forecast_evidence": forecast, "prices": {}, "price_evidence": {},
                       "impact": None, "status": "missing_pre_release_forecast"})
-        for symbol in row.get("expectations", {}):
+        event["expectations"] = dict(row.get("expectations", {}))
+        event["theory"] = None
+        if row.get("currency") in economic_engine.PAIRS and row.get("indicator") in economic_engine.INDICATORS:
+            input_record = {"id": event_id, "official_url": official_url,
+                            "period": match[-1], "released_at": event["release_timestamp"],
+                            "indicator": event["indicator"], "currency": event["currency"],
+                            "actual": event["actual"], "unit": event["unit"]}
+            for field in ("previous", "previous_revised"):
+                if field in event:
+                    input_record[field] = event[field]
+            if forecast:
+                input_record.update(forecast=forecast["value"], forecast_asof=forecast["as_of"],
+                                    forecast_source_url=forecast["source"])
+            theory = economic_engine.analyse(input_record)
+            event["theory"] = {"brief": economic_engine.compact(theory),
+                               "method": "deterministic_conditional_heuristic",
+                               "sessions": theory["sessions"]}
+            if not event["expectations"]:
+                event["expectations"] = {symbol: move["direction"]
+                                         for symbol, move in theory["theoretical_movements"].items()}
+        event["divergence_review"] = []
+        for symbol in event["expectations"]:
             if symbol not in WATCHLIST:
                 raise ValueError(f"Unknown watchlist instrument {symbol}")
             quotes = prices.get(symbol, {})
@@ -162,9 +192,22 @@ def build(releases, forecasts, prices, window_minutes=30):
                                            "before_timestamp": left.isoformat(), "after_timestamp": right.isoformat()}
                 url, provider_id = quotes[left][1]
                 event["price_evidence"][symbol] = {"source": url, "instrument_id": provider_id}
-        if forecast:
+        if forecast and event["expectations"]:
             event["impact"] = impact_divergence.analyze(event)
             event["status"] = "analyzed" if event["prices"] else "missing_market_prices"
+            for symbol, reaction in event["impact"]["instruments"].items():
+                if reaction["status"] == "divergent":
+                    event["divergence_review"].append({
+                        "instrument": symbol, "status": "unexplained",
+                        "expected_direction": reaction["expected_direction"],
+                        "observed_direction": reaction["observed_direction"],
+                        "release_source": official_url, "forecast_source": forecast["source"],
+                        "price_evidence": event["price_evidence"][symbol],
+                        "next_checks": ["overlapping release or news", "liquidity and session timing",
+                                        "instrument definition and quote quality"],
+                    })
+        elif forecast:
+            event["status"] = "missing_directional_hypothesis"
         event["source"] = official_url
         result.append(event)
     return result

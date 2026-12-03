@@ -36,3 +36,34 @@ On GitHub, run **HERMES Live Economic Data Offline Test** for the test suite. It
 has no deployment step. A separate **HERMES UK ONS Integration Test** exercises the
 existing official ONS connector. Forecast CSV and price CSV imports are not live
 feeds. This stage does not change the website or the Pages deployment workflow.
+
+## Supplemental UK observations and archival release verification
+
+```sh
+python -m engine.uk_observations --output /tmp/hermes-uk-observations.json
+python -m engine.verified_releases \
+  --bls-cpi-url https://www.bls.gov/news.release/archives/cpi_02122025.htm \
+  --output /tmp/hermes-releases.json
+python -m engine.live_economic_data --releases /tmp/hermes-releases.json \
+  --output /tmp/hermes-intelligence.json
+```
+
+The **HERMES Official Economic Evidence Test** workflow exercises these sources
+without deploying or uploading data. The UK extension covers ONS MGSX quarterly
+unemployment, ONS IHYQ real quarterly GDP growth, and Bank of England Bank Rate
+effective dates. It deliberately does not convert an effective date or a data
+series update into an announcement timestamp.
+
+The BLS verifier accepts only explicitly selected CPI archive URLs. It records
+the release ID, timezone-aware original publication timestamp, reporting period,
+source checksum, original published value and the previous value if stated in a
+supported form. It refuses unrecognized formats. A previous value from an
+archive is not silently reconciled with later API revisions. A wider release
+calendar and other original release formats are not implemented by this verifier.
+
+Forecast CSV rows must declare `kind` as `market_consensus` or `model_estimate`.
+Model estimates are never substituted for consensus. Where supported the existing
+economic engine supplies conditional direction hypotheses and local session
+context. A detected divergence retains the evidence and starts as unexplained;
+possible contributing factors are checks, not asserted causes. No model is run
+by the integration.
